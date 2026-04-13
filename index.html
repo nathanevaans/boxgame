@@ -1,0 +1,838 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Dots and Boxes</title>
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            margin: 0; padding: 20px; min-height: 100vh;
+            display: flex; justify-content: center; align-items: safe center;
+            background: #0e0e12; color: #e8e8ee;
+            font-family: -apple-system, system-ui, sans-serif;
+        }
+        #wrap {
+            display: flex; gap: 20px; background: #17171f;
+            padding: 22px; border-radius: 10px;
+            box-shadow: 0 4px 20px rgba(0,0,0,0.5);
+        }
+        #controls { width: 240px; min-height: 560px; display: flex; flex-direction: column; }
+        #titleBlock { flex: 0 0 auto; }
+        #titleBlock h1 { font-size: 16px; margin: 0; font-weight: 600; }
+        #controlsInner {
+            flex: 1; display: flex; flex-direction: column;
+            justify-content: center; gap: 14px; font-size: 13px;
+        }
+        .sub { color: #888; font-size: 11px; line-height: 1.5; margin-bottom: 6px; }
+        .row { display: flex; flex-direction: column; gap: 4px; }
+        .row label { color: #aaa; font-size: 12px; display: flex; justify-content: space-between; }
+        input[type=range] { width: 100%; }
+        select, button, input[type=text] {
+            background: #23232e; color: #e8e8ee; border: 1px solid #33333f;
+            padding: 8px 10px; border-radius: 5px; font-size: 12px; cursor: pointer;
+            font-family: inherit;
+        }
+        input[type=text] { text-transform: uppercase; cursor: text; }
+        button:hover { background: #2d2d3a; }
+        button.primary { background: #5b6cff; border-color: #5b6cff; }
+        button.primary:hover { background: #6d7dff; }
+        button:disabled, select:disabled, input:disabled { opacity: 0.45; cursor: not-allowed; }
+        .navBtns { display: flex; gap: 8px; }
+        .navBtns button { flex: 1; }
+        .score { display: flex; justify-content: space-around; font-family: monospace; font-size: 14px; }
+        .score .disc { display: inline-block; width: 14px; height: 14px; border-radius: 3px; vertical-align: middle; margin-right: 6px; border: 1px solid #000; }
+        .score .red { background: #d94848; }
+        .score .blue { background: #4b7bff; }
+        .status { font-family: monospace; font-size: 12px; color: #aaa; padding: 8px 0; min-height: 30px; }
+        canvas { background: #f4efe4; border: 10px solid #000; border-radius: 12px; display: block; }
+    </style>
+</head>
+<body>
+<div id="wrap">
+    <div id="controls">
+        <div id="titleBlock"><h1>Dots and Boxes</h1></div>
+
+        <div id="controlsInner">
+            <div class="row">
+                <label>Mode</label>
+                <select id="modeSel">
+                    <option value="solo">Solo (vs AI)</option>
+                    <option value="host">Host online game</option>
+                    <option value="join">Join online game</option>
+                </select>
+            </div>
+
+            <div class="row" id="codeRow" style="display:none">
+                <label>Room code</label>
+                <input type="text" id="codeInput" maxlength="6" placeholder="ABCD">
+                <button id="connectBtn">Connect</button>
+            </div>
+
+            <div class="row" id="sideRow">
+                <label>You play</label>
+                <select id="sideSel">
+                    <option value="red">Red (move first)</option>
+                    <option value="blue">Blue (move second)</option>
+                </select>
+            </div>
+
+            <div class="row" id="sizeRow">
+                <label>Grid size <span id="sizeVal">6×6</span></label>
+                <input type="range" id="sizeSlider" min="3" max="12" value="6">
+            </div>
+
+            <div class="row" id="depthRow">
+                <label>AI depth <span id="depthVal">2</span></label>
+                <input type="range" id="depthSlider" min="1" max="6" value="2">
+            </div>
+
+            <div class="row" id="blunderRow">
+                <label>AI blunder % <span id="blunderVal">30</span></label>
+                <input type="range" id="blunderSlider" min="0" max="100" value="30">
+            </div>
+
+            <button id="newGame" class="primary">New game</button>
+
+            <div class="navBtns">
+                <button id="backBtn">← Back</button>
+                <button id="forwardBtn">Forward →</button>
+            </div>
+
+            <div class="score">
+                <div><span class="disc red"></span><span id="rScore">0</span></div>
+                <div><span class="disc blue"></span><span id="bScore">0</span></div>
+            </div>
+
+            <div class="status" id="status">Red to move</div>
+        </div>
+    </div>
+
+    <canvas id="canvas" width="560" height="560"></canvas>
+</div>
+
+<script>
+    // ============================================================
+    // CONFIG — set this to your deployed relay URL.
+    // The same relay server (server.js) works unchanged for this game.
+    // ============================================================
+    const SERVER_URL = "wss://othello-wp7z.onrender.com";
+
+    // ============================================================
+    // Board representation.
+    //   ROWS x COLS boxes. Dots are (ROWS+1) x (COLS+1).
+    //   Horizontal edges H[r][c]: (ROWS+1) rows, COLS cols.  Edge above box(r,c) is H[r][c]; below is H[r+1][c].
+    //   Vertical edges   V[r][c]: ROWS rows, (COLS+1) cols.  Edge left of box(r,c) is V[r][c]; right is V[r][c+1].
+    //   Values: 0 = empty; for boxes: 0 empty, 1 red, 2 blue.
+    // ============================================================
+    let ROWS = 6, COLS = 6;
+    const RED = 1, BLUE = 2;
+
+    function initialState() {
+        return {
+            H: Array.from({length: ROWS+1}, () => new Uint8Array(COLS)),
+            V: Array.from({length: ROWS}, () => new Uint8Array(COLS+1)),
+            boxes: Array.from({length: ROWS}, () => new Uint8Array(COLS)),
+        };
+    }
+
+    function cloneState(s) {
+        return {
+            H: s.H.map(row => new Uint8Array(row)),
+            V: s.V.map(row => new Uint8Array(row)),
+            boxes: s.boxes.map(row => new Uint8Array(row)),
+        };
+    }
+
+    function boxSides(s, r, c) {
+        return (s.H[r][c] ? 1 : 0) + (s.H[r+1][c] ? 1 : 0)
+             + (s.V[r][c] ? 1 : 0) + (s.V[r][c+1] ? 1 : 0);
+    }
+
+    function legalEdges(s) {
+        const moves = [];
+        for (let r = 0; r <= ROWS; r++) for (let c = 0; c < COLS; c++) {
+            if (!s.H[r][c]) moves.push({ o: 'h', r, c });
+        }
+        for (let r = 0; r < ROWS; r++) for (let c = 0; c <= COLS; c++) {
+            if (!s.V[r][c]) moves.push({ o: 'v', r, c });
+        }
+        return moves;
+    }
+
+    function edgeExists(s, m) {
+        if (m.o === 'h') {
+            if (m.r < 0 || m.r > ROWS || m.c < 0 || m.c >= COLS) return true;
+            return !!s.H[m.r][m.c];
+        } else {
+            if (m.r < 0 || m.r >= ROWS || m.c < 0 || m.c > COLS) return true;
+            return !!s.V[m.r][m.c];
+        }
+    }
+
+    // Apply an edge. Returns the list of boxes newly claimed by `player`.
+    function applyEdge(s, m, player) {
+        const claimed = [];
+        if (m.o === 'h') {
+            s.H[m.r][m.c] = 1;
+            // Affects box above (m.r-1, m.c) and below (m.r, m.c)
+            if (m.r - 1 >= 0 && boxSides(s, m.r - 1, m.c) === 4) {
+                s.boxes[m.r - 1][m.c] = player; claimed.push([m.r - 1, m.c]);
+            }
+            if (m.r < ROWS && boxSides(s, m.r, m.c) === 4) {
+                s.boxes[m.r][m.c] = player; claimed.push([m.r, m.c]);
+            }
+        } else {
+            s.V[m.r][m.c] = 1;
+            if (m.c - 1 >= 0 && boxSides(s, m.r, m.c - 1) === 4) {
+                s.boxes[m.r][m.c - 1] = player; claimed.push([m.r, m.c - 1]);
+            }
+            if (m.c < COLS && boxSides(s, m.r, m.c) === 4) {
+                s.boxes[m.r][m.c] = player; claimed.push([m.r, m.c]);
+            }
+        }
+        return claimed;
+    }
+
+    function countBoxes(s) {
+        let r = 0, b = 0;
+        for (let i = 0; i < ROWS; i++) for (let j = 0; j < COLS; j++) {
+            if (s.boxes[i][j] === RED) r++;
+            else if (s.boxes[i][j] === BLUE) b++;
+        }
+        return { r, b };
+    }
+
+    function totalEdges() {
+        return (ROWS+1)*COLS + ROWS*(COLS+1);
+    }
+
+    function edgesDrawn(s) {
+        let n = 0;
+        for (let r = 0; r <= ROWS; r++) for (let c = 0; c < COLS; c++) if (s.H[r][c]) n++;
+        for (let r = 0; r < ROWS; r++) for (let c = 0; c <= COLS; c++) if (s.V[r][c]) n++;
+        return n;
+    }
+
+    function isTerminal(s) { return edgesDrawn(s) === totalEdges(); }
+
+    // ============================================================
+    // AI — heuristic + shallow alpha-beta.
+    // Principle: avoid creating a 3-sided box (a "gift"). Prefer moves that
+    // complete a box. Otherwise play a "safe" move (keeps all affected boxes
+    // at <=2 sides).
+    // ============================================================
+    function moveConsequence(s, m) {
+        // Returns { completes: number of boxes completed, gives: number of 3-sided boxes created }
+        let completes = 0, gives = 0;
+        const check = (r, c) => {
+            if (r < 0 || r >= ROWS || c < 0 || c >= COLS) return;
+            const sides = boxSides(s, r, c) + 1; // simulate adding this edge
+            if (sides === 4) completes++;
+            else if (sides === 3) gives++;
+        };
+        if (m.o === 'h') { check(m.r - 1, m.c); check(m.r, m.c); }
+        else { check(m.r, m.c - 1); check(m.r, m.c); }
+        return { completes, gives };
+    }
+
+    function evaluate(s, aiPlayer) {
+        const { r, b } = countBoxes(s);
+        const ai = aiPlayer === RED ? r : b;
+        const opp = aiPlayer === RED ? b : r;
+        return ai - opp;
+    }
+
+    function orderedMoves(s) {
+        const moves = legalEdges(s);
+        // Prefer completing moves, then safe moves, then sacrificing moves.
+        const scored = moves.map(m => {
+            const cons = moveConsequence(s, m);
+            let score;
+            if (cons.completes > 0) score = 1000 + cons.completes * 10;
+            else if (cons.gives === 0) score = 500;
+            else score = -cons.gives * 10;
+            return { m, score };
+        });
+        scored.sort((a, b) => b.score - a.score);
+        return scored.map(x => x.m);
+    }
+
+    function negamax(s, player, depth, alpha, beta, aiPlayer) {
+        if (isTerminal(s) || depth === 0) {
+            const sign = player === aiPlayer ? 1 : -1;
+            return sign * evaluate(s, aiPlayer);
+        }
+        const moves = orderedMoves(s);
+        let best = -Infinity;
+        for (const m of moves) {
+            const ns = cloneState(s);
+            const claimed = applyEdge(ns, m, player);
+            // If player claimed a box, they move again.
+            const nextPlayer = claimed.length > 0 ? player : (player === RED ? BLUE : RED);
+            let val;
+            if (nextPlayer === player) {
+                val = negamax(ns, player, depth - 1, alpha, beta, aiPlayer);
+            } else {
+                val = -negamax(ns, nextPlayer, depth - 1, -beta, -alpha, aiPlayer);
+            }
+            if (val > best) best = val;
+            if (best > alpha) alpha = best;
+            if (alpha >= beta) break;
+        }
+        return best;
+    }
+
+    function pickAIMove(s, player, depth, blunderRate) {
+        const moves = legalEdges(s);
+        if (moves.length === 0) return null;
+
+        // Blunder: on any given move, with probability blunderRate, play
+        // a uniformly random legal move (which may well give away a box).
+        // This preserves "sometimes makes mistakes" without overriding the
+        // obvious play of taking a free box at low blunder rates.
+        if (blunderRate > 0 && Math.random() < blunderRate) {
+            return moves[Math.floor(Math.random() * moves.length)];
+        }
+
+        // Quick tier classification:
+        const completing = [];
+        const safe = [];
+        const sacrificial = [];
+        for (const m of moves) {
+            const cons = moveConsequence(s, m);
+            if (cons.completes > 0) completing.push({ m, cons });
+            else if (cons.gives === 0) safe.push({ m, cons });
+            else sacrificial.push({ m, cons });
+        }
+
+        // If we can complete a box, always do so (smart play).
+        if (completing.length > 0) {
+            if (depth <= 1 || completing.length === 1) {
+                completing.sort((a, b) => b.cons.completes - a.cons.completes);
+                return completing[0].m;
+            }
+            return bestByLookahead(s, player, depth, completing.map(x => x.m));
+        }
+
+        // No completing move. Prefer safe moves.
+        if (safe.length > 0) {
+            if (depth <= 1) {
+                // At depth 1 with no blunder, still play a safe move but don't
+                // bother searching — pick any safe move.
+                return safe[Math.floor(Math.random() * safe.length)].m;
+            }
+            return bestByLookahead(s, player, depth, safe.map(x => x.m));
+        }
+
+        // Only sacrificial moves left — must give opponent something.
+        if (depth <= 1) {
+            // Minimize immediate gift size.
+            sacrificial.sort((a, b) => a.cons.gives - b.cons.gives);
+            return sacrificial[0].m;
+        }
+        return bestByLookahead(s, player, depth, sacrificial.map(x => x.m));
+    }
+
+    function bestByLookahead(s, player, depth, candidateMoves) {
+        let bestMove = candidateMoves[0];
+        let bestVal = -Infinity;
+        for (const m of candidateMoves) {
+            const ns = cloneState(s);
+            const claimed = applyEdge(ns, m, player);
+            const nextPlayer = claimed.length > 0 ? player : (player === RED ? BLUE : RED);
+            let val;
+            if (nextPlayer === player) {
+                val = negamax(ns, player, depth - 1, -Infinity, Infinity, player);
+            } else {
+                val = -negamax(ns, nextPlayer, depth - 1, -Infinity, Infinity, player);
+            }
+            if (val > bestVal) { bestVal = val; bestMove = m; }
+        }
+        return bestMove;
+    }
+
+    // ============================================================
+    // Rendering.
+    // ============================================================
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+    const SIZE = canvas.width;
+    const MARGIN = 40;
+    let CELL = (SIZE - 2 * MARGIN) / COLS;
+    let DOT_R = 5;
+    let HIT_R = CELL * 0.35; // click tolerance perpendicular to edge
+
+    function recomputeLayout() {
+        CELL = (SIZE - 2 * MARGIN) / COLS;
+        HIT_R = CELL * 0.35;
+        // Shrink dots slightly on large grids so they don't dominate
+        DOT_R = Math.max(2.5, Math.min(5, CELL * 0.12));
+    }
+
+    function dotPos(r, c) {
+        return { x: MARGIN + c * CELL, y: MARGIN + r * CELL };
+    }
+
+    function drawBoard(state, toMove, lastEdge, lastClaimed, hoverEdge) {
+        // Background
+        ctx.fillStyle = "#f4efe4";
+        ctx.fillRect(0, 0, SIZE, SIZE);
+
+        // Filled boxes
+        for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+            const v = state.boxes[r][c];
+            if (v === 0) continue;
+            const p = dotPos(r, c);
+            ctx.fillStyle = v === RED ? "rgba(217, 72, 72, 0.75)" : "rgba(75, 123, 255, 0.75)";
+            ctx.fillRect(p.x, p.y, CELL, CELL);
+            // Highlight newly claimed
+            if (lastClaimed && lastClaimed.some(([lr, lc]) => lr === r && lc === c)) {
+                ctx.strokeStyle = "#ffcc55";
+                ctx.lineWidth = 3;
+                ctx.strokeRect(p.x + 2, p.y + 2, CELL - 4, CELL - 4);
+            }
+        }
+
+        // Drawn edges
+        ctx.lineCap = "round";
+        ctx.strokeStyle = "#222";
+        ctx.lineWidth = 4;
+        for (let r = 0; r <= ROWS; r++) for (let c = 0; c < COLS; c++) {
+            if (!state.H[r][c]) continue;
+            const a = dotPos(r, c), b = dotPos(r, c + 1);
+            ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+        }
+        for (let r = 0; r < ROWS; r++) for (let c = 0; c <= COLS; c++) {
+            if (!state.V[r][c]) continue;
+            const a = dotPos(r, c), b = dotPos(r + 1, c);
+            ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+        }
+
+        // Highlight last edge
+        if (lastEdge) {
+            ctx.strokeStyle = "#ffcc55";
+            ctx.lineWidth = 5;
+            if (lastEdge.o === 'h') {
+                const a = dotPos(lastEdge.r, lastEdge.c), b = dotPos(lastEdge.r, lastEdge.c + 1);
+                ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+            } else {
+                const a = dotPos(lastEdge.r, lastEdge.c), b = dotPos(lastEdge.r + 1, lastEdge.c);
+                ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+            }
+        }
+
+        // Hover edge preview
+        if (hoverEdge) {
+            ctx.strokeStyle = toMove === RED ? "rgba(217, 72, 72, 0.55)" : "rgba(75, 123, 255, 0.55)";
+            ctx.lineWidth = 4;
+            if (hoverEdge.o === 'h') {
+                const a = dotPos(hoverEdge.r, hoverEdge.c), b = dotPos(hoverEdge.r, hoverEdge.c + 1);
+                ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+            } else {
+                const a = dotPos(hoverEdge.r, hoverEdge.c), b = dotPos(hoverEdge.r + 1, hoverEdge.c);
+                ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+            }
+        }
+
+        // Dots (on top)
+        ctx.fillStyle = "#222";
+        for (let r = 0; r <= ROWS; r++) for (let c = 0; c <= COLS; c++) {
+            const p = dotPos(r, c);
+            ctx.beginPath(); ctx.arc(p.x, p.y, DOT_R, 0, 2*Math.PI); ctx.fill();
+        }
+    }
+
+    // Convert canvas click to an edge (or null)
+    function edgeAtPoint(x, y) {
+        // Determine cell-space coords
+        const cx = (x - MARGIN) / CELL;
+        const cy = (y - MARGIN) / CELL;
+        if (cx < -0.5 || cy < -0.5 || cx > COLS + 0.5 || cy > ROWS + 0.5) return null;
+
+        // Find nearest horizontal edge and nearest vertical edge; pick whichever is closer.
+        // Horizontal edge row index = round(cy), col index = floor(cx), dist = |cy - row| * CELL
+        const hRow = Math.round(cy);
+        const hCol = Math.floor(cx);
+        const hDist = Math.abs(cy - hRow) * CELL;
+        const hValid = hRow >= 0 && hRow <= ROWS && hCol >= 0 && hCol < COLS
+                        && (cx - hCol) >= 0 && (cx - hCol) <= 1;
+
+        const vCol = Math.round(cx);
+        const vRow = Math.floor(cy);
+        const vDist = Math.abs(cx - vCol) * CELL;
+        const vValid = vRow >= 0 && vRow < ROWS && vCol >= 0 && vCol <= COLS
+                        && (cy - vRow) >= 0 && (cy - vRow) <= 1;
+
+        let candidate = null;
+        if (hValid && (!vValid || hDist <= vDist) && hDist <= HIT_R) {
+            candidate = { o: 'h', r: hRow, c: hCol };
+        } else if (vValid && vDist <= HIT_R) {
+            candidate = { o: 'v', r: vRow, c: vCol };
+        }
+        return candidate;
+    }
+
+    // ============================================================
+    // History.
+    // ============================================================
+    let history = [];
+    let historyIndex = 0;
+
+    function pushHistoryState({ state, toMove, gameOver, lastEdge = null, lastClaimed = [], note = "" }) {
+        const snapshot = {
+            state: cloneState(state), toMove, gameOver,
+            lastEdge: lastEdge ? { ...lastEdge } : null,
+            lastClaimed: lastClaimed.map(x => x.slice()),
+            note
+        };
+        if (historyIndex < history.length - 1) history = history.slice(0, historyIndex + 1);
+        history.push(snapshot);
+        historyIndex = history.length - 1;
+    }
+
+    function loadHistoryState(index) {
+        const s = history[index];
+        state = cloneState(s.state);
+        toMove = s.toMove;
+        gameOver = s.gameOver;
+        lastEdge = s.lastEdge ? { ...s.lastEdge } : null;
+        lastClaimed = s.lastClaimed.map(x => x.slice());
+    }
+
+    function isViewingLatest() { return historyIndex === history.length - 1; }
+
+    // ============================================================
+    // Game state & networking.
+    // ============================================================
+    let state, toMove, humanColor;
+    let gameOver = false, aiThinking = false;
+    let lastEdge = null, lastClaimed = [];
+    let hoverEdge = null;
+    let netMode = 'solo';
+    let ws = null;
+    let netRole = null;
+    let peerConnected = false;
+    let connected = false;
+    let gameStarted = false;
+
+    const modeSel = document.getElementById("modeSel");
+    const codeRow = document.getElementById("codeRow");
+    const codeInput = document.getElementById("codeInput");
+    const sideSel = document.getElementById("sideSel");
+    const sideRow = document.getElementById("sideRow");
+    const depthSlider = document.getElementById("depthSlider");
+    const depthRow = document.getElementById("depthRow");
+    const depthVal = document.getElementById("depthVal");
+    const sizeSlider = document.getElementById("sizeSlider");
+    const sizeVal = document.getElementById("sizeVal");
+    const blunderSlider = document.getElementById("blunderSlider");
+    const blunderRow = document.getElementById("blunderRow");
+    const blunderVal = document.getElementById("blunderVal");
+    const newGameBtn = document.getElementById("newGame");
+    const backBtn = document.getElementById("backBtn");
+    const forwardBtn = document.getElementById("forwardBtn");
+    const rScoreEl = document.getElementById("rScore");
+    const bScoreEl = document.getElementById("bScore");
+    const statusEl = document.getElementById("status");
+
+    depthSlider.addEventListener("input", () => { depthVal.textContent = depthSlider.value; });
+    blunderSlider.addEventListener("input", () => { blunderVal.textContent = blunderSlider.value; });
+    sizeSlider.addEventListener("input", () => {
+        const n = parseInt(sizeSlider.value, 10);
+        sizeVal.textContent = `${n}×${n}`;
+    });
+    // Resize the board only when the slider is released, to avoid rebuilding on every pixel.
+    sizeSlider.addEventListener("change", () => {
+        const n = parseInt(sizeSlider.value, 10);
+        ROWS = n; COLS = n;
+        recomputeLayout();
+        resetBoardState();
+        refreshUI();
+        if (netMode === 'solo') scheduleAIIfNeeded();
+    });
+
+    modeSel.addEventListener("change", () => {
+        netMode = modeSel.value;
+        codeRow.style.display = netMode === 'solo' ? 'none' : 'flex';
+        sideRow.style.display = netMode === 'solo' ? 'flex' : 'none';
+        depthRow.style.display = netMode === 'solo' ? 'flex' : 'none';
+        blunderRow.style.display = netMode === 'solo' ? 'flex' : 'none';
+
+        if (ws) { try { ws.close(); } catch {} ws = null; }
+        connected = false; peerConnected = false; gameStarted = false;
+
+        if (netMode === 'host') {
+            codeInput.value = Math.random().toString(36).slice(2, 6).toUpperCase();
+            codeInput.readOnly = true;
+            connectBtn.style.display = 'none';
+            resetBoardState();
+            gameStarted = false;
+            connectNet(codeInput.value);
+            statusEl.textContent = 'Connecting…';
+        } else if (netMode === 'join') {
+            codeInput.value = '';
+            codeInput.readOnly = false;
+            connectBtn.style.display = '';
+            statusEl.textContent = 'Enter code and press Connect.';
+        }
+
+        resetBoardState();
+        refreshUI();
+    });
+
+    const connectBtn = document.getElementById("connectBtn");
+    connectBtn.addEventListener("click", () => {
+        if (netMode === 'solo') return;
+        const code = codeInput.value.toUpperCase().trim();
+        if (!code) { alert('Enter a room code.'); return; }
+        codeInput.value = code;
+        if (ws) { try { ws.close(); } catch {} }
+        resetBoardState();
+        gameStarted = false;
+        connectNet(code);
+        statusEl.textContent = 'Connecting…';
+        refreshUI();
+    });
+
+    function startGame() {
+        if (netMode === 'solo') {
+            if (ws) { try { ws.close(); } catch {} ws = null; }
+            connected = false; peerConnected = false; gameStarted = true;
+            humanColor = sideSel.value === 'red' ? RED : BLUE;
+            resetBoardState();
+            refreshUI();
+            scheduleAIIfNeeded();
+            return;
+        }
+
+        if (!connected || !peerConnected) {
+            alert('Wait until both players are connected before starting a new game.');
+            return;
+        }
+
+        humanColor = RED;
+        netRole = 'red';
+        gameStarted = true;
+        resetBoardState();
+        ws.send(JSON.stringify({ type: 'newgame', yourColor: 'blue', rows: ROWS, cols: COLS }));
+        statusEl.textContent = 'New game — you are red. Red to move.';
+        refreshUI();
+    }
+
+    function connectNet(code) {
+        peerConnected = false; connected = false;
+        ws = new WebSocket(SERVER_URL);
+
+        ws.onopen = () => {
+            connected = true;
+            ws.send(JSON.stringify({ type: 'join', code }));
+        };
+        ws.onerror = () => { statusEl.textContent = 'Connection error — is the server running?'; };
+        ws.onclose = () => {
+            connected = false; peerConnected = false;
+            if (netMode !== 'solo') { statusEl.textContent = 'Disconnected'; refreshUI(); }
+        };
+        ws.onmessage = (e) => {
+            let m; try { m = JSON.parse(e.data); } catch { return; }
+
+            if (m.type === 'joined') {
+                peerConnected = m.peers === 2;
+                if (m.peers === 1) {
+                    statusEl.textContent = `Connected. Code: ${code}. Waiting for opponent…`;
+                } else {
+                    statusEl.textContent = `Connected. Press "New game" to start (you'll play Red).`;
+                }
+                refreshUI();
+            } else if (m.type === 'peer-joined') {
+                peerConnected = true;
+                statusEl.textContent = `Opponent joined. Press "New game" to start (you'll play Red).`;
+                refreshUI();
+            } else if (m.type === 'peer-left') {
+                peerConnected = false; gameStarted = false;
+                statusEl.textContent = 'Opponent disconnected.';
+                refreshUI();
+            } else if (m.type === 'full') {
+                alert('Room is full.'); ws.close();
+            } else if (m.type === 'move') {
+                if (!gameStarted) return;
+                const edge = { o: m.o, r: m.r, c: m.c };
+                if (edgeExists(state, edge)) return;
+                const claimed = applyEdge(state, edge, toMove);
+                lastEdge = edge; lastClaimed = claimed;
+                const name = toMove === RED ? 'Red' : 'Blue';
+                const desc = describeEdge(edge);
+                advanceAfterRealMove(claimed.length > 0, `${name} drew ${desc}${claimed.length ? ` (+${claimed.length})` : ''}`);
+            } else if (m.type === 'newgame') {
+                humanColor = m.yourColor === 'red' ? RED : BLUE;
+                netRole = m.yourColor;
+                if (m.rows && m.cols) {
+                    ROWS = m.rows; COLS = m.cols;
+                    sizeSlider.value = ROWS;
+                    sizeVal.textContent = `${ROWS}×${COLS}`;
+                    recomputeLayout();
+                }
+                gameStarted = true;
+                resetBoardState();
+                statusEl.textContent = `New game — you are ${netRole}. Red to move.`;
+                refreshUI();
+            }
+        };
+    }
+
+    function describeEdge(e) {
+        return e.o === 'h' ? `h${e.r},${e.c}` : `v${e.r},${e.c}`;
+    }
+
+    function resetBoardState() {
+        state = initialState();
+        toMove = RED;
+        gameOver = false;
+        aiThinking = false;
+        lastEdge = null;
+        lastClaimed = [];
+        history = [];
+        historyIndex = 0;
+        pushHistoryState({ state, toMove, gameOver, lastEdge, lastClaimed, note: "Start" });
+    }
+
+    function refreshUI() {
+        const { r, b } = countBoxes(state);
+        rScoreEl.textContent = r;
+        bScoreEl.textContent = b;
+
+        const latest = isViewingLatest();
+        drawBoard(state, toMove, lastEdge, lastClaimed, latest ? hoverEdge : null);
+
+        backBtn.disabled = aiThinking || historyIndex === 0;
+        forwardBtn.disabled = aiThinking || historyIndex >= history.length - 1;
+
+        if (!latest) {
+            const step = historyIndex;
+            const total = history.length - 1;
+            const note = history[historyIndex].note ? ` — ${history[historyIndex].note}` : "";
+            statusEl.textContent = `Viewing move ${step}/${total}${note}`;
+            return;
+        }
+
+        if (gameOver) {
+            let msg;
+            if (r > b) msg = `Red wins ${r}–${b}`;
+            else if (b > r) msg = `Blue wins ${b}–${r}`;
+            else msg = `Draw ${r}–${b}`;
+            statusEl.textContent = msg;
+        } else if (netMode !== 'solo' && (!connected || !peerConnected || !gameStarted)) {
+            // leave status as-is
+        } else {
+            const name = toMove === RED ? "Red" : "Blue";
+            let who;
+            if (netMode === 'solo') who = toMove === humanColor ? "your" : "AI's";
+            else who = toMove === humanColor ? "your" : "opponent's";
+            statusEl.textContent = `${name} to move (${who})`;
+            if (aiThinking) statusEl.textContent += " — thinking…";
+        }
+    }
+
+    function advanceAfterRealMove(extraTurn, note = "") {
+        if (isTerminal(state)) {
+            gameOver = true;
+        } else if (!extraTurn) {
+            toMove = toMove === RED ? BLUE : RED;
+        }
+        pushHistoryState({ state, toMove, gameOver, lastEdge, lastClaimed, note });
+        refreshUI();
+        if (netMode === 'solo') scheduleAIIfNeeded();
+    }
+
+    function scheduleAIIfNeeded() {
+        if (netMode !== 'solo') return;
+        if (gameOver) return;
+        if (!isViewingLatest()) return;
+        if (toMove === humanColor) return;
+
+        aiThinking = true;
+        refreshUI();
+        setTimeout(() => {
+            const depth = parseInt(depthSlider.value, 10);
+            const blunder = parseInt(blunderSlider.value, 10) / 100;
+            const move = pickAIMove(state, toMove, depth, blunder);
+            aiThinking = false;
+            if (move) {
+                const aiName = toMove === RED ? "Red" : "Blue";
+                const claimed = applyEdge(state, move, toMove);
+                lastEdge = move; lastClaimed = claimed;
+                const desc = describeEdge(move);
+                advanceAfterRealMove(claimed.length > 0, `${aiName} drew ${desc}${claimed.length ? ` (+${claimed.length})` : ''}`);
+            }
+        }, 80);
+    }
+
+    canvas.addEventListener("mousemove", (e) => {
+        if (!isViewingLatest() || gameOver || aiThinking) { hoverEdge = null; refreshUI(); return; }
+        if (!gameStarted) { hoverEdge = null; return; }
+        if (toMove !== humanColor) { hoverEdge = null; refreshUI(); return; }
+        if (netMode !== 'solo' && !(connected && peerConnected)) { hoverEdge = null; return; }
+
+        const rect = canvas.getBoundingClientRect();
+        const x = (e.clientX - rect.left) * (SIZE / rect.width);
+        const y = (e.clientY - rect.top) * (SIZE / rect.height);
+        const edge = edgeAtPoint(x, y);
+        const newHover = (edge && !edgeExists(state, edge)) ? edge : null;
+
+        // Only redraw if hover changed
+        const same = (newHover && hoverEdge && newHover.o === hoverEdge.o && newHover.r === hoverEdge.r && newHover.c === hoverEdge.c)
+                  || (!newHover && !hoverEdge);
+        if (!same) { hoverEdge = newHover; refreshUI(); }
+    });
+
+    canvas.addEventListener("mouseleave", () => {
+        if (hoverEdge) { hoverEdge = null; refreshUI(); }
+    });
+
+    canvas.addEventListener("click", (e) => {
+        if (gameOver || aiThinking || !isViewingLatest()) return;
+        if (!gameStarted) return;
+        if (toMove !== humanColor) return;
+        if (netMode !== 'solo' && !(connected && peerConnected)) return;
+
+        const rect = canvas.getBoundingClientRect();
+        const x = (e.clientX - rect.left) * (SIZE / rect.width);
+        const y = (e.clientY - rect.top) * (SIZE / rect.height);
+        const edge = edgeAtPoint(x, y);
+        if (!edge || edgeExists(state, edge)) return;
+
+        const claimed = applyEdge(state, edge, toMove);
+        lastEdge = edge; lastClaimed = claimed;
+        hoverEdge = null;
+
+        if (netMode !== 'solo' && ws?.readyState === 1) {
+            ws.send(JSON.stringify({ type: 'move', o: edge.o, r: edge.r, c: edge.c }));
+        }
+
+        const humanName = toMove === RED ? "Red" : "Blue";
+        const desc = describeEdge(edge);
+        advanceAfterRealMove(claimed.length > 0, `${humanName} drew ${desc}${claimed.length ? ` (+${claimed.length})` : ''}`);
+    });
+
+    backBtn.addEventListener("click", () => {
+        if (aiThinking || historyIndex === 0) return;
+        historyIndex--; loadHistoryState(historyIndex); refreshUI();
+    });
+
+    forwardBtn.addEventListener("click", () => {
+        if (aiThinking || historyIndex >= history.length - 1) return;
+        historyIndex++; loadHistoryState(historyIndex); refreshUI();
+    });
+
+    newGameBtn.addEventListener("click", startGame);
+    sideSel.addEventListener("change", () => { if (netMode === 'solo') startGame(); });
+
+    // Initial boot
+    recomputeLayout();
+    humanColor = RED;
+    gameStarted = true;
+    resetBoardState();
+    refreshUI();
+    scheduleAIIfNeeded();
+</script>
+</body>
+</html>
